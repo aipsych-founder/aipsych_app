@@ -1,0 +1,128 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>AIPsych Realtime Client</title>
+</head>
+<body>
+<script>
+/*
+  Realtime WebRTC client for AIPsych
+  - startSession(serverBase): POST /session -> get sessionId, create RTCPeerConnection
+  - negotiates by POST /negotiate with {sessionId, sdp}
+  - sends mic audio to PC, plays incoming audio from AI
+  - forwards datachannel JSON messages to Flutter via flutter_inappwebview.callHandler('Flutter', ...)
+*/
+
+let pc = null;
+let localStream = null;
+let dataChannel = null;
+let sessionId = null;
+
+function sendToFlutter(obj) {
+  if (window.flutter_inappwebview && window.flutter_inappwebview.callHandler) {
+    try { window.flutter_inappwebview.callHandler('Flutter', JSON.stringify(obj)); } catch(e) { console.log('callHandler err', e); }
+  } else if (window.Flutter && window.Flutter.postMessage) {
+    try { window.Flutter.postMessage(JSON.stringify(obj)); } catch(e){ console.log('postMessage err', e); }
+  } else {
+    console.log('flutter handler missing', obj);
+  }
+}
+
+async function startSession(serverBase) {
+  sendToFlutter({event:'status', message:'starting session'});
+  try {
+    // create session on server
+    const r = await fetch(serverBase + '/session', { method: 'POST', headers:{'Content-Type':'application/json'} });
+    if (!r.ok) throw new Error('session failed: ' + r.status);
+    const j = await r.json();
+    // Accept multiple shapes: { sessionId } or { id } or { session_id }
+    sessionId = j.sessionId || j.id || j.session_id || null;
+    sendToFlutter({event:'status', message: 'session created', raw: j});
+
+    // build pc
+    const config = { iceServers: [{ urls: ['stun:stun.l.google.com:19302'] }], sdpSemantics: 'unified-plan' };
+    pc = new RTCPeerConnection(config);
+
+    pc.onicecandidate = async (e) => {
+      if (e.candidate) return; // wait until null candidate to send sdp in many flows - but we'll send once offer gathered
+      // nothing special here
+    };
+
+    pc.onconnectionstatechange = () => {
+      sendToFlutter({event:'pc_state', state: pc.connectionState});
+    };
+
+    pc.ontrack = (e) => {
+      try {
+        const audio = document.createElement('audio');
+        audio.autoplay = true;
+        audio.srcObject = e.streams[0];
+        audio.play().catch(err => console.log('audio play err', err));
+        sendToFlutter({event:'ai_audio_started'});
+      } catch(err) {
+        sendToFlutter({event:'error', message: 'ontrack error: ' + err.toString()});
+      }
+    };
+
+    // datachannel (for transcripts and events)
+    dataChannel = pc.createDataChannel('oai-events');
+    dataChannel.onopen = () => sendToFlutter({event:'datachannel_open'});
+    dataChannel.onmessage = (m) => {
+      try {
+        const parsed = JSON.parse(m.data);
+        sendToFlutter({event:'data', payload: parsed});
+      } catch(e) {
+        sendToFlutter({event:'data', payload: {raw: m.data}});
+      }
+    };
+
+    // get microphone
+    localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+
+    // create offer
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+
+    // send SDP to server -> server will POST to Realtime and return answerSdp
+    const negResp = await fetch(serverBase + '/negotiate', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ sessionId: sessionId, sdp: pc.localDescription.sdp })
+    });
+    if (!negResp.ok) throw new Error('negotiate failed: ' + negResp.status);
+    const negJson = await negResp.json();
+    const answerSdp = negJson.answerSdp || negJson.answer || negJson.sdp;
+    if (!answerSdp) throw new Error('no answer sdp in negotiate response: ' + JSON.stringify(negJson));
+    await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+
+    sendToFlutter({ event: 'ready' });
+  } catch (err) {
+    sendToFlutter({ event: 'error', message: err.toString() });
+    console.error(err);
+    stopSession();
+  }
+}
+
+async function stopSession() {
+  try {
+    if (localStream) {
+      localStream.getTracks().forEach(t => t.stop());
+      localStream = null;
+    }
+    if (pc) {
+      try { pc.getSenders().forEach(s => { try { if (s.track) s.track.stop(); } catch(e){} }); } catch(e){}
+      pc.close();
+      pc = null;
+    }
+    dataChannel = null;
+    sessionId = null;
+    sendToFlutter({event:'stopped'});
+  } catch (err) {
+    sendToFlutter({event:'error', message: err.toString()});
+  }
+}
+</script>
+</body>
+</html>
