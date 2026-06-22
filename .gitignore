@@ -43,3 +43,14 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+# Node related
+node_modules/
+node-pipeline/node_modules/
+
+# Legacy Flutter/Dart/Pub related
+.flutter-plugins
+.packages
+.env
+server/.env
+*.env
